@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+venv/
+env/
+ENV/
+.venv/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+tasks.db
+
+# Cookies & Auth
+cookies.txt
+cookies.json
+
+# Logs
+*.log
+worker.log
+nohup.out
+
+# Process IDs
+*.pid
+
+# Temp / Workspace
+monitor_history.json
+*.mp4
+*.wav
+*.mp3
+/tmp/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Playwright
+.playwright/
+playwright-report/
+test-results/
+~/.douyin-playwright-profile/
