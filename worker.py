@@ -29,9 +29,13 @@ COOKIE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
-# DeepSeek Config
-DEEPSEEK_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
+# 阿里云百炼 DashScope LLM 配置
+# 参考: AliyunAPIClient.java
+#   URL  : https://coding.dashscope.aliyuncs.com/v1/chat/completions
+#   模型 : qwen3.7-plus（可切换 qwen3.6-plus / kimi-k2.5 / glm-5 / MiniMax-M2.5）
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", os.getenv("ALIYUN_API_KEY", os.getenv("DEEPSEEK_API_KEY", "")))
+DASHSCOPE_URL = os.getenv("DASHSCOPE_URL", "https://coding.dashscope.aliyuncs.com/v1/chat/completions")
+DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
 CHECK_INTERVAL = 30 * 60  # 30 minutes
 
 _running = True
@@ -158,20 +162,44 @@ def fetch_latest_videos(sec_uid: str) -> list:
 
 
 def summarize_text(text: str) -> str:
-    if not text: return ""
-    prompt = f"请用中文总结以下抖音视频的转录内容。要求：\n1. 一句话概括核心主题\n2. 列出3个关键点\n3. 提炼金句（如有）\n\n内容：\n{text[:3000]}"
-    
+    """调用阿里云百炼 DashScope 总结转录内容，参考 AliyunAPIClient.java"""
+    if not text:
+        return ""
+    if not DASHSCOPE_API_KEY:
+        return "总结失败: 未配置 DASHSCOPE_API_KEY / ALIYUN_API_KEY 环境变量"
+
+    system_prompt = "你是一名擅长中文内容摘要的助手。请严格按照要求总结抖音视频转录文本，语言精炼、信息准确。"
+    user_prompt = (
+        f"请用中文总结以下抖音视频的转录内容。要求：\n"
+        f"1. 一句话概括核心主题\n"
+        f"2. 列出3个关键点（用 1) 2) 3) 编号）\n"
+        f"3. 提炼金句（如有则用「」括起，没有则写「无」）\n\n"
+        f"内容：\n{text[:3000]}"
+    )
+
     try:
-        resp = requests.post(DEEPSEEK_URL, json={
-            "model": "deepseek-chat",
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 500
-        }, headers={
-            "Authorization": f"Bearer {DEEPSEEK_KEY}",
-            "Content-Type": "application/json"
-        }, timeout=30)
-        result = resp.json()
-        return result['choices'][0]['message']['content']
+        payload = {
+            "model": DASHSCOPE_MODEL,
+            "stream": False,
+            "temperature": 0.7,
+            "max_tokens": 500,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user",   "content": user_prompt},
+            ],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {DASHSCOPE_API_KEY}",
+        }
+        resp = requests.post(DASHSCOPE_URL, json=payload, headers=headers, timeout=60)
+        if resp.status_code != 200:
+            return f"总结失败: HTTP {resp.status_code} {resp.text[:200]}"
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return f"总结失败: 无 choices 返回 {str(data)[:200]}"
+        return choices[0]["message"]["content"]
     except Exception as e:
         return f"总结失败: {str(e)}"
 

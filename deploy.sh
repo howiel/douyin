@@ -8,7 +8,7 @@
 # 部署产物:
 #   - /opt/douyin_service/           代码目录
 #   - /opt/douyin_service/venv/      Python 虚拟环境
-#   - /opt/douyin_service/.env       环境变量（含 DEEPSEEK_API_KEY 等）
+#   - /opt/douyin_service/.env       环境变量（含 DASHSCOPE_API_KEY 等）
 #   - /opt/douyin_service/logs/      运行日志
 #   - systemd: douyin-api + douyin-worker（开机自启）
 #   - 可选: Nginx 反代 + Let's Encrypt HTTPS
@@ -22,7 +22,7 @@ API_HOST="${API_HOST:-127.0.0.1}"       # 有 Nginx 反代时建议只监听本�
 API_PORT="${API_PORT:-8000}"
 DOMAIN="${DOMAIN:-}"                     # 留空则跳过 Nginx/HTTPS
 NO_NGINX="${NO_NGINX:-0}"                # =1 强制跳过 Nginx/HTTPS
-DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY:-}" # 可直接传，不传则写入占位
+DASHSCOPE_API_KEY="${DASHSCOPE_API_KEY:-${ALIYUN_API_KEY:-${DEEPSEEK_API_KEY:-}}}"
 
 # ---------- 颜色输出 ----------
 if [ -t 1 ]; then
@@ -146,7 +146,11 @@ sudo -u "$RUN_USER" mkdir -p logs
 if [ ! -f .env ]; then
   sudo -u "$RUN_USER" tee .env >/dev/null << ENVEOF
 # Douyin Transcribe Service 环境变量
-DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+# 阿里云百炼 DashScope（优先），兼容别名 ALIYUN_API_KEY / DEEPSEEK_API_KEY
+DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
+# 可选覆盖默认模型: qwen3.7-plus / qwen3.6-plus / kimi-k2.5 / glm-5 / MiniMax-M2.5
+# DASHSCOPE_MODEL=qwen3.7-plus
+# DASHSCOPE_URL=https://coding.dashscope.aliyuncs.com/v1/chat/completions
 # CHECK_INTERVAL=1800
 ENVEOF
 fi
@@ -323,7 +327,7 @@ ok "部署完成！"
 echo "============================================================"
 echo ""
 echo "  代码目录 : $INSTALL_DIR"
-echo "  环境变量 : $INSTALL_DIR/.env  （记得填入 DEEPSEEK_API_KEY）"
+echo "  环境变量 : $INSTALL_DIR/.env  （记得填入 DASHSCOPE_API_KEY / ALIYUN_API_KEY）"
 echo "  日志目录 : $INSTALL_DIR/logs/{api,worker}.log"
 echo ""
 echo "  服务管理:"
@@ -337,7 +341,7 @@ if [ -n "$DOMAIN" ] && [ "$NO_NGINX" != "1" ]; then
   echo "              手动测试: sudo certbot renew --dry-run"
   echo ""
 fi
-echo "  立即设置 DeepSeek Key（否则 worker 总结会失败）:"
-echo "    sudo sh -c 'echo \"DEEPSEEK_API_KEY=sk-你的KEY\" >> $INSTALL_DIR/.env'"
+echo "  立即设置阿里云 DashScope Key（否则 worker 总结会失败）:"
+echo "    sudo sh -c 'echo \"DASHSCOPE_API_KEY=sk-sp-你的KEY\" >> $INSTALL_DIR/.env'"
 echo "    sudo systemctl restart douyin-worker douyin-api"
 echo ""
