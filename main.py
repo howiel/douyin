@@ -56,11 +56,6 @@ def init_db():
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        columns = [row['name'] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()]
-        if 'user_id' not in columns:
-            conn.execute("ALTER TABLE tasks ADD COLUMN user_id TEXT REFERENCES users(sec_uid)")
-        if 'summary' not in columns:
-            conn.execute("ALTER TABLE tasks ADD COLUMN summary TEXT DEFAULT ''")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
@@ -80,6 +75,17 @@ def init_db():
                 language TEXT DEFAULT 'zh'
             )
         """)
+        columns = [row['name'] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+        if 'user_id' not in columns:
+            try:
+                conn.execute("ALTER TABLE tasks ADD COLUMN user_id TEXT REFERENCES users(sec_uid)")
+            except Exception:
+                pass
+        if 'summary' not in columns:
+            try:
+                conn.execute("ALTER TABLE tasks ADD COLUMN summary TEXT DEFAULT ''")
+            except Exception:
+                pass
         conn.commit()
     print(f"Database: {DB_PATH}")
 
