@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
 """
-Douyin Local Monitor (Mac/Ubuntu Edition) - v3.0 (Single Run Mode)
+Douyin Local Monitor (Mac/Ubuntu Edition) - v5.0 (Single Run Mode)
 由外部 Shell 脚本调度，每次只执行一轮检查，完成后自动退出。
+v5: 支持系统用户隔离 (LOCAL_USER_ID 环境变量或默认用户)，提交任务时携带 user_id。
 """
 
 import os
 import json
 import time
 import re
+import hashlib
 import asyncio
 import requests
 from playwright.async_api import async_playwright
 
-# Configuration
-SERVER_URL = "https://v.ppchatapp.com"
+SERVER_URL = os.getenv("SERVER_URL", "https://c.ppchatapp.com")
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), "monitor_history.json")
 PROFILE_DIR = os.path.expanduser("~/.douyin-playwright-profile")
+
+SYSTEM_USER_SALT = "douyin-service:v5:system-user"
+
+def _gen_system_user_id(name: str) -> str:
+    raw = f"{SYSTEM_USER_SALT}|{str(name or '').strip()}"
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
+
+LOCAL_USER_NAME = os.getenv("LOCAL_USER_NAME", "默认用户").strip()
+LOCAL_USER_ID = os.getenv("LOCAL_USER_ID", "").strip() or _gen_system_user_id(LOCAL_USER_NAME)
+SYSTEM_USER_HEADER = {"X-User-Id": LOCAL_USER_ID}
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -32,10 +43,15 @@ def save_history(history):
 
 def get_watched_users():
     try:
-        resp = requests.get(f"{SERVER_URL}/api/users", timeout=10)
+        resp = requests.get(
+            f"{SERVER_URL}/api/users", timeout=10, headers=SYSTEM_USER_HEADER
+        )
         if resp.status_code == 200:
             users = resp.json()
-            print(f"[同步] 找到 {len(users)} 个监控目标。")
+            print(
+                f"[同步 (user={LOCAL_USER_NAME} id={LOCAL_USER_ID[:8]}..)] "
+                f"找到 {len(users)} 个监控目标。"
+            )
             return users
         else:
             print(f"[错误] 无法连接服务器获取用户列表: {resp.status_code}")
@@ -44,15 +60,18 @@ def get_watched_users():
         print(f"[错误] 服务器连接失败: {e}")
         return []
 
-def submit_video(video_url, user_id):
+
+def submit_video(video_url, sec_uid):
     try:
-        resp = requests.post(f"{SERVER_URL}/api/submit", json={
-            "url": video_url,
-            "model": "base"
-        }, timeout=10)
+        resp = requests.post(
+            f"{SERVER_URL}/api/submit",
+            json={"url": video_url, "model": "base", "user_id": LOCAL_USER_ID},
+            headers=SYSTEM_USER_HEADER,
+            timeout=10,
+        )
         if resp.status_code == 200:
             task = resp.json()
-            print(f"  ✅ [成功] 提交任务 {task['task_id']} -> {video_url}")
+            print(f"  ✅ [成功] 任务 {task.get('task_id')} -> {video_url}")
             return True
         else:
             print(f"  ❌ [失败] 服务器拒绝: {resp.text}")
