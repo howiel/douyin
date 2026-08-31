@@ -23,6 +23,12 @@ API_PORT="${API_PORT:-8000}"
 DOMAIN="${DOMAIN:-}"                     # 留空则跳过 Nginx/HTTPS
 NO_NGINX="${NO_NGINX:-0}"                # =1 强制跳过 Nginx/HTTPS
 DASHSCOPE_API_KEY="${DASHSCOPE_API_KEY:-${ALIYUN_API_KEY:-${DEEPSEEK_API_KEY:-}}}"
+# SMAX (g31.ssmax.net) 优先接口：只要 SMAX_API_KEY 非空就优先走；失败回退到 DashScope
+SMAX_API_KEY="${SMAX_API_KEY:-}"
+SMAX_URL="${SMAX_URL:-http://g31.ssmax.net:8317/v1/chat/completions}"
+SMAX_MODEL="${SMAX_MODEL:-qwen3.8-flash}"
+SMAX_REASONING_EFFORT="${SMAX_REASONING_EFFORT:-xhigh}"
+SMAX_TIMEOUT="${SMAX_TIMEOUT:-90}"
 
 # ---------- 颜色输出 ----------
 if [ -t 1 ]; then
@@ -146,7 +152,14 @@ sudo -u "$RUN_USER" mkdir -p logs
 if [ ! -f .env ]; then
   sudo -u "$RUN_USER" tee .env >/dev/null << ENVEOF
 # Douyin Transcribe Service 环境变量
-# 阿里云百炼 DashScope（优先），兼容别名 ALIYUN_API_KEY / DEEPSEEK_API_KEY
+# SMAX (g31.ssmax.net) 优先 LLM 接口（推荐）
+# 填入后 worker 会先调 SMAX，失败再回退到下面的 DashScope
+SMAX_API_KEY=${SMAX_API_KEY}
+# SMAX_URL=${SMAX_URL}
+# SMAX_MODEL=${SMAX_MODEL}
+# SMAX_REASONING_EFFORT=${SMAX_REASONING_EFFORT}
+# SMAX_TIMEOUT=${SMAX_TIMEOUT}
+# 阿里云百炼 DashScope（兼容别名 ALIYUN_API_KEY / DEEPSEEK_API_KEY）
 DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
 # 可选覆盖默认模型: qwen3.7-plus / qwen3.6-plus / kimi-k2.5 / glm-5 / MiniMax-M2.5
 # DASHSCOPE_MODEL=qwen3.7-plus
@@ -327,7 +340,7 @@ ok "部署完成！"
 echo "============================================================"
 echo ""
 echo "  代码目录 : $INSTALL_DIR"
-echo "  环境变量 : $INSTALL_DIR/.env  （记得填入 DASHSCOPE_API_KEY / ALIYUN_API_KEY）"
+echo "  环境变量 : $INSTALL_DIR/.env  （建议填入 SMAX_API_KEY；兜底填 DASHSCOPE_API_KEY / ALIYUN_API_KEY）"
 echo "  日志目录 : $INSTALL_DIR/logs/{api,worker}.log"
 echo ""
 echo "  服务管理:"
@@ -341,7 +354,8 @@ if [ -n "$DOMAIN" ] && [ "$NO_NGINX" != "1" ]; then
   echo "              手动测试: sudo certbot renew --dry-run"
   echo ""
 fi
-echo "  立即设置阿里云 DashScope Key（否则 worker 总结会失败）:"
+echo "  立即设置 SMAX 优先 Key（推荐；失败会自动回退到 DashScope）:"
+echo "    sudo sh -c 'echo \"SMAX_API_KEY=sk-你的SMAX-KEY\" >> $INSTALL_DIR/.env'"
 echo "    sudo sh -c 'echo \"DASHSCOPE_API_KEY=sk-sp-你的KEY\" >> $INSTALL_DIR/.env'"
 echo "    sudo systemctl restart douyin-worker douyin-api"
 echo ""

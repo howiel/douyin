@@ -38,6 +38,16 @@ ssl._create_default_https_context = ssl._create_unverified_context
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", os.getenv("ALIYUN_API_KEY", os.getenv("DEEPSEEK_API_KEY", "")))
 DASHSCOPE_URL = os.getenv("DASHSCOPE_URL", "https://coding.dashscope.aliyuncs.com/v1/chat/completions")
 DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "qwen3.7-plus")
+
+# -------- SMAX (g31.ssmax.net) 优先 LLM 接口 --------
+# 用户指定: http://g31.ssmax.net:8317/v1/chat/completions + model=qwen3.8-flash + reasoning_effort=xhigh
+# 只要 SMAX_API_KEY 非空就优先走；失败则回退到 DashScope
+SMAX_API_KEY = os.getenv("SMAX_API_KEY", "")
+SMAX_URL = os.getenv("SMAX_URL", "http://g31.ssmax.net:8317/v1/chat/completions")
+SMAX_MODEL = os.getenv("SMAX_MODEL", "qwen3.8-flash")
+SMAX_REASONING_EFFORT = os.getenv("SMAX_REASONING_EFFORT", "xhigh")
+SMAX_TIMEOUT = int(os.getenv("SMAX_TIMEOUT", "90"))
+
 CHECK_INTERVAL = 30 * 60  # 30 minutes
 
 SYSTEM_USER_SALT = "douyin-service:v5:system-user"
@@ -597,12 +607,7 @@ def fetch_latest_videos(sec_uid: str) -> list:
     return []
 
 
-def summarize_text(text: str) -> str:
-    if not text:
-        return ""
-    if not DASHSCOPE_API_KEY:
-        return "总结失败: 未配置 DASHSCOPE_API_KEY / ALIYUN_API_KEY 环境变量"
-
+def _build_summary_messages(text: str):
     system_prompt = "你是一名擅长中文内容摘要的助手。请严格按照要求总结抖音视频转录文本，语言精炼、信息准确。"
     user_prompt = (
         f"请用中文总结以下抖音视频的转录内容。要求：\n"
@@ -611,32 +616,72 @@ def summarize_text(text: str) -> str:
         f"3. 提炼金句（如有则用「」括起，没有则写「无」）\n\n"
         f"内容：\n{text[:3000]}"
     )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
-    try:
-        payload = {
-            "model": DASHSCOPE_MODEL,
-            "stream": False,
-            "temperature": 0.7,
-            "max_tokens": 500,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {DASHSCOPE_API_KEY}",
-        }
-        resp = requests.post(DASHSCOPE_URL, json=payload, headers=headers, timeout=60)
-        if resp.status_code != 200:
-            return f"总结失败: HTTP {resp.status_code} {resp.text[:200]}"
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            return f"总结失败: 无 choices 返回 {str(data)[:200]}"
-        return choices[0]["message"]["content"]
-    except Exception as e:
-        return f"总结失败: {str(e)}"
+
+def summarize_text(text: str) -> str:
+    if not text:
+        return ""
+    messages = _build_summary_messages(text)
+    errors: list[str] = []
+
+    # 1) 优先 SMAX（用户指定 qwen3.8-flash + reasoning_effort=xhigh）
+    if SMAX_API_KEY:
+        try:
+            payload = {
+                "model": SMAX_MODEL,
+                "stream": False,
+                "reasoning_effort": SMAX_REASONING_EFFORT,
+                "messages": messages,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {SMAX_API_KEY}",
+            }
+            resp = requests.post(SMAX_URL, json=payload, headers=headers, timeout=SMAX_TIMEOUT)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    return choices[0]["message"]["content"]
+                errors.append(f"SMAX 无 choices: {str(data)[:200]}")
+            else:
+                errors.append(f"SMAX HTTP {resp.status_code}: {resp.text[:200]}")
+        except Exception as e:
+            errors.append(f"SMAX 异常: {str(e)}")
+
+    # 2) 回退: 阿里云百炼 DashScope (qwen3.7-plus)
+    if DASHSCOPE_API_KEY:
+        try:
+            payload = {
+                "model": DASHSCOPE_MODEL,
+                "stream": False,
+                "temperature": 0.7,
+                "max_tokens": 500,
+                "messages": messages,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {DASHSCOPE_API_KEY}",
+            }
+            resp = requests.post(DASHSCOPE_URL, json=payload, headers=headers, timeout=60)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    return choices[0]["message"]["content"]
+                errors.append(f"DashScope 无 choices: {str(data)[:200]}")
+            else:
+                errors.append(f"DashScope HTTP {resp.status_code}: {resp.text[:200]}")
+        except Exception as e:
+            errors.append(f"DashScope 异常: {str(e)}")
+
+    if not errors:
+        return "总结失败: 未配置任何可用的 LLM API Key (SMAX 或 DASHSCOPE_API_KEY)"
+    return "总结失败: " + " | ".join(errors)
 
 
 def check_users():
