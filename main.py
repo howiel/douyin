@@ -410,9 +410,9 @@ def _enrich_type_row(r: sqlite3.Row) -> dict:
     return d
 
 
-def _list_system_users_raw():
-    with get_db() as conn:
-        rows = conn.execute("""
+def _list_system_users_raw(conn: Optional[sqlite3.Connection] = None):
+    def _do(c):
+        rows = c.execute("""
             SELECT su.id, su.name, su.created_at,
                    (SELECT COUNT(*) FROM tasks t WHERE t.system_user_id = su.id) AS video_count,
                    (SELECT COUNT(*) FROM followed_accounts fa WHERE fa.system_user_id = su.id) AS follow_count,
@@ -420,6 +420,10 @@ def _list_system_users_raw():
             FROM system_users su ORDER BY su.created_at DESC
         """).fetchall()
         return [_enrich_type_row(r) for r in rows]
+    if conn is not None:
+        return _do(conn)
+    with get_db() as c:
+        return _do(c)
 
 
 @app.get("/api/system_users")
@@ -478,6 +482,28 @@ def create_system_user(req: SystemUserRequest):
 def create_type(req: SystemUserRequest):
     """新语义：创建类型（JSON {"name":"财经号"} → 返回 {"type_id":16hex, "type_name":...}）。"""
     return _create_system_user(req)
+
+
+def _delete_system_user(type_id: str):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM system_users WHERE id=?", (type_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="类型不存在")
+    return {"message": "类型已删除", "type_id": type_id, "id": type_id}
+
+
+@app.delete("/api/system_users/{type_id}")
+def delete_system_user(type_id: str):
+    """兼容旧名：删除系统用户/类型。不级联删除其 tasks 与 followed_accounts（保留数据）。"""
+    return _delete_system_user(type_id)
+
+
+@app.delete("/api/types/{type_id}")
+def delete_type(type_id: str):
+    """新语义：删除类型。不级联删除该类型下的任务和关注账号（保留历史数据）。"""
+    return _delete_system_user(type_id)
 
 
 # ========== Followed Accounts API (原 /api/users) ==========
@@ -825,8 +851,35 @@ def fetch_user_info(sec_uid: str) -> dict:
 # ========== Web UI ==========
 
 @app.get("/", response_class=HTMLResponse)
-def index():
-    return HTMLResponse(content=HTML_TEMPLATE)
+def index(
+    query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
+    tab: Optional[str] = Query(default=None),
+):
+    """
+    原首页（视频/关注列表）。
+    - 支持 ?type_id=xxx 或 ?user_id=xxx 预选中类型
+    - 支持 &tab=videos 或 &tab=users 预选中 Tab（默认 videos）
+    点击类型从独立类型页 /types 跳转过来即可定位到该类型的视图
+    """
+    html = HTML_TEMPLATE
+    defaults = {
+        "DEFAULT_TYPE_ID": json.dumps((query_type_id or query_uid) or ""),
+        "DEFAULT_TAB": json.dumps((tab if tab in ("videos", "users") else "videos")),
+    }
+    for k, v in defaults.items():
+        html = html.replace(f'"__{k}__"', v)
+    return HTMLResponse(content=html)
+
+
+@app.get("/types", response_class=HTMLResponse)
+def types_page():
+    """独立类型列表页：一个新的完整页面，列出所有类型卡片，点击卡片跳回 /?type_id=<id>"""
+    with get_db() as conn:
+        rows = _list_system_users_raw(conn=conn)
+    types_json = json.dumps(rows, ensure_ascii=False)
+    content = TYPES_PAGE_TEMPLATE.replace("/* TYPES_JSON_PLACEHOLDER */", types_json)
+    return HTMLResponse(content=content)
 
 
 @app.get("/task/{task_id}", response_class=HTMLResponse)
@@ -845,27 +898,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>抖音视频监控 · 类型独立视图</title>
+<title>抖音视频监控 · 类型视图</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
 .container { max-width: 900px; margin: 0 auto; padding: 20px; }
 .header-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
 h1 { font-size: 1.5rem; color: #38bdf8; display: flex; align-items: center; gap: 10px; }
-.type-switcher { display: flex; gap: 8px; align-items: center; }
+.type-switcher { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .type-switcher select, .type-switcher button, .type-switcher input {
   background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 13px;
 }
 .type-switcher button { background: #fbbf24; color: #1e293b; border: none; cursor: pointer; font-weight: 700; }
 .type-switcher button:hover { background: #fcd34d; }
+.type-switcher button.link-btn { background: #334155; color: #e2e8f0; }
+.type-switcher button.link-btn:hover { background: #475569; }
 .tabs { display: flex; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #334155; }
 .tab { padding: 10px 20px; cursor: pointer; color: #94a3b8; border-bottom: 2px solid transparent; transition: 0.2s; }
 .tab.active { color: #38bdf8; border-color: #38bdf8; }
 .content-section { display: none; }
 .content-section.active { display: block; }
 .section-hint { color: #64748b; font-size: 12px; margin: 4px 4px 12px; }
-.breadcrumb-hint { color: #fbbf24; font-size: 12px; margin: 4px 4px 12px; font-weight: 600; }
-.breadcrumb-hint a { color: #fbbf24; text-decoration: underline; cursor: pointer; }
 .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 12px; border: 1px solid #334155; display: flex; gap: 12px; align-items: start; }
 .card-img { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; background: #334155; }
 .card-body { flex: 1; }
@@ -877,9 +930,6 @@ h1 { font-size: 1.5rem; color: #38bdf8; display: flex; align-items: center; gap:
 .badge-completed { background: #22c55e22; color: #22c55e; }
 .badge-failed { background: #ef444422; color: #ef4444; }
 .badge-downloading { background: #3b82f622; color: #3b82f6; }
-.badge-dedup { background: #fbbf2422; color: #fbbf24; }
-.type-card { cursor: pointer; transition: border-color .2s; }
-.type-card:hover { border-color: #fbbf24; }
 .input-group { background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 20px; display: flex; gap: 10px; border: 1px solid #334155; flex-wrap: wrap; }
 input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; min-width: 200px; }
 .btn { padding: 10px 16px; border-radius: 8px; border: none; font-weight: 600; cursor: pointer; background: #38bdf8; color: #0f172a; }
@@ -904,32 +954,28 @@ input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; b
   <div class="header-bar">
     <h1>📺 抖音监控中心 · 类型视图</h1>
     <div class="type-switcher">
+      <button class="link-btn" onclick="location.href='/types'">🗂️ 类型列表</button>
       <label style="color:#94a3b8;font-size:12px">当前类型：</label>
       <select id="userSelect" onchange="onUserSelectChange()"></select>
       <button onclick="openCreateUserModal()">+ 创建类型</button>
     </div>
   </div>
 
-  <div id="routeBar"></div>
-
   <div class="tabs">
-    <div class="tab active" onclick="switchTab('types')">🗂️ 类型列表</div>
-    <div class="tab"        onclick="switchTab('videos')">🎬 视频列表</div>
+    <div class="tab active" onclick="switchTab('videos')">🎬 视频列表</div>
     <div class="tab"        onclick="switchTab('users')">👥 关注列表</div>
   </div>
 
-  <div id="types" class="content-section active">
-    <div id="systemUserList"><div class="empty">加载中...</div></div>
-  </div>
-
-  <div id="videos" class="content-section">
-    <div id="breadcrumbVideos" class="breadcrumb-hint" style="display:none"></div>
+  <div id="videos" class="content-section active">
     <div class="section-hint">当前类型：<b id="currentUserHintVideos">默认类型</b> · 列表每 5s 自动刷新</div>
+    <div class="input-group">
+      <input type="text" id="videoUrl" placeholder="粘贴抖音视频/图文链接，立即提取并总结...">
+      <button class="btn" onclick="submitTask()">🚀 提交任务</button>
+    </div>
     <div id="videoList"><div class="empty">加载中...</div></div>
   </div>
 
   <div id="users" class="content-section">
-    <div id="breadcrumbUsers" class="breadcrumb-hint" style="display:none"></div>
     <div class="section-hint">当前类型：<b id="currentUserHintUsers">默认类型</b></div>
     <div class="input-group">
       <input type="text" id="userUrl" placeholder="粘贴抖音用户主页链接...">
@@ -945,6 +991,27 @@ input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; b
 <script>
 const API = location.origin;
 const LS_KEY = 'current_type_id';
+// 服务器端从 ?type_id= / &tab= 注入默认值（否则为空字符串和 videos）
+const BOOT_DEFAULT_TYPE_ID = "__DEFAULT_TYPE_ID__";
+const BOOT_DEFAULT_TAB    = "__DEFAULT_TAB__";
+
+function parseQueryRoute() {
+  const sp = new URLSearchParams(location.search);
+  let typeId = sp.get('type_id') || sp.get('user_id') || '';
+  let tab = sp.get('tab');
+  if (tab !== 'videos' && tab !== 'users') tab = null;
+  // URL 没带时，fallback 到服务端通过替换注入的 BOOT_*（可能仍为空，再用 localStorage）
+  if (!typeId && BOOT_DEFAULT_TYPE_ID) typeId = BOOT_DEFAULT_TYPE_ID;
+  if (!tab && BOOT_DEFAULT_TAB) tab = BOOT_DEFAULT_TAB;
+  return { typeId, tab: (tab || 'videos') };
+}
+function rewriteUrl(typeId, tab) {
+  const params = new URLSearchParams();
+  if (typeId) params.set('type_id', typeId);
+  if (tab)    params.set('tab', tab);
+  const qs = params.toString();
+  history.replaceState(null, '', qs ? ('/?' + qs) : '/');
+}
 
 function currentUserId() {
   const sel = document.getElementById('userSelect');
@@ -979,7 +1046,6 @@ function showToast(msg, err) {
 async function refreshUserSelect(prefId) {
   const sel = document.getElementById('userSelect');
   try {
-    // 新语义: GET /api/types；失败再回退旧 /api/system_users（兼容老部署）
     let list = [];
     try {
       const r = await fetch(API + '/api/types', { headers: apiHeaders() });
@@ -1005,7 +1071,7 @@ async function refreshUserSelect(prefId) {
       opt.dataset.name = displayName;
       sel.appendChild(opt);
     });
-    const desired = prefId || currentUserId() || list[0].id || list[0].type_id;
+    const desired = prefId || parseQueryRoute().typeId || currentUserId() || list[0].id || list[0].type_id;
     const exists = list.some(u => (u.id === desired) || (u.type_id === desired));
     sel.value = exists ? desired : (list[0].id || list[0].type_id);
     setCurrentUser(sel.value);
@@ -1014,117 +1080,23 @@ async function refreshUserSelect(prefId) {
 function onUserSelectChange() {
   const newId = document.getElementById('userSelect').value;
   setCurrentUser(newId);
-  // 切换下拉 → 更新 URL hash: 如果当前在 videos/users，push 路由 /#/type/<id>/videos 或 users
   const active = document.querySelector('.tab.active');
-  if (active) {
-    const m = (active.getAttribute('onclick') || '').match(/switchTab\\('([^']+)'\\)/);
-    if (m) {
-      const tab = m[1];
-      if ((tab === 'videos' || tab === 'users') && newId) {
-        history.replaceState(null, '', `#/type/${newId}/${tab}`);
-      } else if (tab === 'types') {
-        history.replaceState(null, '', '#/');
-      }
-      switchTab(tab, true);
-    }
-  }
+  const tab = active ? (active.getAttribute('onclick') || '').split("'")[1] : parseQueryRoute().tab;
+  rewriteUrl(newId, tab);
+  switchTab(tab, true);
 }
 
-function switchTab(id, skipUserHint) {
-  // 类型列表 tab 在 UI 上的 id 叫 "types"，但兼容老代码内部仍映射到 loadSystemUsers()
-  const dataId = (id === 'types') ? 'systemUsers' : id;
+function switchTab(id, skipRewrite) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.content-section').forEach(s => s.classList.remove('active'));
-  const tabLabel = (id === 'videos') ? 'videos' : (id === 'users' ? 'users' : 'types');
+  const tabLabel = (id === 'users') ? 'users' : 'videos';
   const btn = document.querySelector(`.tab[onclick="switchTab('${tabLabel}')"]`);
   if (btn) btn.classList.add('active');
   const el = document.getElementById(tabLabel);
   if (el) el.classList.add('active');
-  updateBreadcrumb();
-  if (tabLabel === 'types') loadSystemUsers();
-  else if (tabLabel === 'videos') loadVideos();
+  if (!skipRewrite) rewriteUrl(currentUserId(), tabLabel);
+  if (tabLabel === 'videos') loadVideos();
   else if (tabLabel === 'users') loadUsers();
-}
-
-// ======== Hash 路由：/#/type/<typeId>/videos 和 /#/type/<typeId>/users ========
-// 直接打开 URL 时：先 set 当前类型 → 再 switchTab 到对应页面 → 刷新
-function parseHashRoute() {
-  const h = location.hash || '';
-  const m = h.match(/^#\\/type\\/([^/]+)\\/(videos|users)$/);
-  if (m) return { typeId: decodeURIComponent(m[1]), tab: m[2] };
-  if (h === '' || h === '#' || h === '#/') return { typeId: null, tab: 'types' };
-  return null;
-}
-function updateBreadcrumb() {
-  const r = parseHashRoute();
-  const vBar = document.getElementById('breadcrumbVideos');
-  const uBar = document.getElementById('breadcrumbUsers');
-  const label = (id, name) => `🔗 类型视图：<b style="color:#fde68a">${name || id}</b>（ID: ${id}） · <a onclick="backToTypes()">← 返回类型列表</a>`;
-  if (vBar) { vBar.style.display = (r && r.tab === 'videos') ? 'block' : 'none'; if (r && r.tab === 'videos') {
-    const sel = document.getElementById('userSelect');
-    const opt = sel ? [].find.call(sel.options, o => o.value === r.typeId) : null;
-    vBar.innerHTML = label(r.typeId, opt ? (opt.dataset.name || opt.text) : '');
-  } }
-  if (uBar) { uBar.style.display = (r && r.tab === 'users') ? 'block' : 'none'; if (r && r.tab === 'users') {
-    const sel = document.getElementById('userSelect');
-    const opt = sel ? [].find.call(sel.options, o => o.value === r.typeId) : null;
-    uBar.innerHTML = label(r.typeId, opt ? (opt.dataset.name || opt.text) : '');
-  } }
-}
-async function applyHashRoute() {
-  const r = parseHashRoute();
-  if (!r) { updateBreadcrumb(); return; }
-  if (r.typeId) {
-    // 先刷新下拉（确保类型在下拉里存在，就算新 URL 带的是别的 ID 也能切过去）
-    await refreshUserSelect(r.typeId);
-  }
-  switchTab(r.tab);
-}
-window.addEventListener('hashchange', () => { applyHashRoute(); });
-function backToTypes() { history.pushState(null, '', '#/'); switchTab('types'); }
-
-async function loadSystemUsers() {
-  const list = document.getElementById('systemUserList');
-  try {
-    let rows = [];
-    try {
-      const r = await fetch(API + '/api/types', { headers: apiHeaders() });
-      if (r.ok) rows = await r.json();
-    } catch(e) {}
-    if (!Array.isArray(rows) || rows.length === 0) {
-      const r2 = await fetch(API + '/api/system_users', { headers: apiHeaders() });
-      if (r2.ok) rows = await r2.json();
-    }
-    if (!rows.length) {
-      list.innerHTML = '<div class="empty">尚未创建类型<button class="btn" style="margin-top:16px" onclick="openCreateUserModal()">+ 创建第一个类型</button></div>';
-      return;
-    }
-    list.innerHTML = rows.map(u => {
-      const tid = u.type_id || u.id;
-      const tname = u.type_name || u.name || tid;
-      return `
-      <div class="card type-card" onclick="openUser('${tid}','videos')">
-        <div class="card-body">
-          <div class="card-title">${tname} <span style="color:#64748b;font-weight:400;font-size:12px">类型ID: ${tid}</span></div>
-          <div class="card-meta">
-            👥 关注 ${u.follow_count||0} 个抖音号 · 🎬 ${u.video_count||0} 条视频
-            ${u.last_video_at ? ' · 最近更新 ' + new Date(u.last_video_at + 'Z').toLocaleString() : ''}
-          </div>
-          <div style="margin-top:8px;text-align:right">
-            <span class="btn btn-sm" onclick="event.stopPropagation();openUser('${tid}','videos')">➡ 视频</span>
-            <span class="btn btn-sm" onclick="event.stopPropagation();openUser('${tid}','users')">➡ 关注</span>
-          </div>
-        </div>
-      </div>`;
-    }).join('');
-  } catch(e) { list.innerHTML = '<div class="empty">加载失败</div>'; console.error(e); }
-}
-
-function openUser(uid, tabName) {
-  const realTab = (tabName === 'types') ? 'videos' : tabName;
-  // 跳 URL hash：/#/type/<uid>/videos 或 /users
-  history.pushState(null, '', `#/type/${uid}/${realTab}`);
-  applyHashRoute();
 }
 
 async function addUser() {
@@ -1179,6 +1151,22 @@ async function checkUsers() {
   } catch(e) { showToast('检查失败', true); }
 }
 
+async function submitTask() {
+  const url = document.getElementById('videoUrl').value.trim();
+  if (!url) { showToast('请输入视频链接', true); return; }
+  try {
+    const res = await fetch(API + '/api/submit', {
+      method: 'POST', headers: apiHeaders(), body: JSON.stringify({ url, type_id: currentUserId() })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail);
+    showToast('已提交任务: ' + (data.task_id || ''));
+    document.getElementById('videoUrl').value = '';
+    if (data.task_id) location.href = '/task/' + data.task_id;
+    else loadVideos();
+  } catch(e) { showToast('失败: ' + e.message, true); }
+}
+
 async function loadVideos() {
   const list = document.getElementById('videoList');
   try {
@@ -1188,14 +1176,13 @@ async function loadVideos() {
     list.innerHTML = videos.map(v => {
       const sc = 'badge-' + v.status;
       const st = {pending:'等待中',downloading:'下载中',extracting:'提取音频',transcribing:'识别中',summarizing:'总结中',completed:'已完成',failed:'失败'}[v.status] || v.status;
-      const dedupBadge = ''; // 复用标记可以自己加
       return `
       <div class="card">
         <div class="card-body">
           <div class="card-title" style="cursor:pointer;color:#38bdf8" onclick="location.href='/task/${v.id}'">${v.title || '未命名'}</div>
           <div class="card-meta">
             ${v.author ? '👤 '+v.author+' · ' : ''} ${new Date(v.created_at+'Z').toLocaleString()}
-            <span class="badge ${sc}">${st}</span>${dedupBadge}
+            <span class="badge ${sc}">${st}</span>
           </div>
           ${v.summary ? `<div class="summary-box">🤖 ${v.summary}</div>` : ''}
           <div style="margin-top:6px">
@@ -1207,7 +1194,6 @@ async function loadVideos() {
   } catch(e) { list.innerHTML = '<div class="empty">加载失败</div>'; }
 }
 
-// ========== 创建类型 Modal ==========
 function openCreateUserModal() {
   const root = document.getElementById('modalRoot');
   root.innerHTML = `
@@ -1245,22 +1231,207 @@ async function createUserGo() {
     closeModal();
     const newId = d.type_id || d.id;
     await refreshUserSelect(newId);
-    loadSystemUsers();
+    rewriteUrl(newId, parseQueryRoute().tab);
     showToast('已创建类型：' + (d.type_name || d.name || newId));
   } catch(e) { showToast('创建失败: ' + e.message, true); }
 }
 
-// ========== 启动 ==========
 setInterval(() => {
   const vs = document.getElementById('videos');
   if (vs && vs.classList.contains('active')) loadVideos();
 }, 5000);
 
 (async function boot() {
-  // 先刷新下拉，后应用 hash 路由（这样 URL 里带的 typeId 能精确匹配到下拉中）
-  await refreshUserSelect();
-  await applyHashRoute();
+  const r = parseQueryRoute();
+  await refreshUserSelect(r.typeId);
+  rewriteUrl(currentUserId(), r.tab);
+  switchTab(r.tab, true);
 })();
+</script>
+</body>
+</html>"""
+
+
+TYPES_PAGE_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>抖音视频监控 · 类型列表</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
+.container { max-width: 900px; margin: 0 auto; padding: 20px; }
+.header-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 1.5rem; color: #38bdf8; display: flex; align-items: center; gap: 10px; }
+.toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.toolbar a, .toolbar button {
+  background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px;
+  padding: 6px 12px; font-size: 13px; text-decoration: none; cursor: pointer;
+}
+.toolbar a:hover, .toolbar button:hover { background: #334155; }
+.toolbar .primary { background: #fbbf24; color: #1e293b; border: none; font-weight: 700; }
+.toolbar .primary:hover { background: #fcd34d; }
+.card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 12px; border: 1px solid #334155; display: flex; gap: 12px; align-items: start; }
+.type-card { cursor: pointer; transition: border-color .2s; }
+.type-card:hover { border-color: #fbbf24; }
+.card-body { flex: 1; }
+.card-title { font-weight: 600; font-size: 15px; margin-bottom: 6px; color: #e2e8f0; }
+.card-title:hover { color: #fbbf24; }
+.card-meta { color: #64748b; font-size: 12px; }
+.btn { padding: 8px 14px; border-radius: 8px; border: none; font-weight: 600; cursor: pointer; background: #38bdf8; color: #0f172a; font-size: 13px; }
+.btn:hover { background: #7dd3fc; }
+.btn-sm { padding: 6px 12px; font-size: 12px; }
+.btn-danger { background: #ef4444; color: white; }
+.btn-ghost { background: #334155; color: #e2e8f0; }
+.btn-ghost:hover { background: #475569; }
+.empty { text-align: center; padding: 40px; color: #475569; }
+.summary-bar { background: #1e293b; border-radius: 8px; padding: 10px 14px; color: #94a3b8; font-size: 12px; margin-bottom: 16px; border: 1px solid #334155; }
+.summary-bar b { color: #fbbf24; }
+.toast { position: fixed; bottom: 20px; right: 20px; background: #22c55e; color: white; padding: 12px 20px; border-radius: 8px; z-index: 100; transform: translateY(100px); opacity: 0; transition: 0.3s; }
+.toast.show { transform: translateY(0); opacity: 1; }
+.toast.error { background: #ef4444; }
+.modal-backdrop { position: fixed; inset: 0; background: rgba(15,23,42,0.7); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.modal { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; width: min(92vw, 400px); }
+.modal h3 { margin-bottom: 14px; color: #fbbf24; }
+.input-group { background: #1e293b; padding: 0; display: flex; gap: 10px; flex-wrap: wrap; }
+input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; min-width: 200px; }
+.card-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header-bar">
+    <h1>🗂️ 类型列表</h1>
+    <div class="toolbar">
+      <a href="/">📺 返回监控中心</a>
+      <button class="primary" onclick="openCreateTypeModal()">+ 创建类型</button>
+    </div>
+  </div>
+
+  <div class="summary-bar">
+    共 <b id="totalCount">0</b> 个类型 · 点击卡片进入该类型的视频列表，或点击右侧按钮直接进入「关注列表」视图
+  </div>
+
+  <div id="typeList"><div class="empty">加载中...</div></div>
+</div>
+
+<div class="toast" id="toast"></div>
+<div id="modalRoot"></div>
+<script>
+const API = location.origin;
+const types = /* TYPES_JSON_PLACEHOLDER */;
+
+function showToast(msg, err) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = 'toast' + (err ? ' error' : '');
+  setTimeout(() => t.classList.add('show'), 10);
+  setTimeout(() => t.classList.remove('show'), 3000);
+}
+function openVideos(id) { location.href = '/?type_id=' + encodeURIComponent(id) + '&tab=videos'; }
+function openUsers(id)  { location.href = '/?type_id=' + encodeURIComponent(id) + '&tab=users';  }
+
+function render() {
+  const list = document.getElementById('typeList');
+  const counter = document.getElementById('totalCount');
+  if (!Array.isArray(types)) {
+    list.innerHTML = '<div class="empty">类型数据加载异常</div>';
+    counter.textContent = '0';
+    return;
+  }
+  counter.textContent = types.length;
+  if (!types.length) {
+    list.innerHTML = '<div class="empty">尚未创建类型<button class="btn" style="margin-top:16px" onclick="openCreateTypeModal()">+ 创建第一个类型</button></div>';
+    return;
+  }
+  list.innerHTML = types.map(t => {
+    const tid = t.type_id || t.id;
+    const tname = t.type_name || t.name || tid;
+    return `
+    <div class="card type-card" onclick="openVideos('${tid}')">
+      <div class="card-body">
+        <div class="card-title">
+          ${tname}
+          <span style="color:#64748b;font-weight:400;font-size:12px;margin-left:8px">类型ID: ${tid}</span>
+        </div>
+        <div class="card-meta">
+          👥 关注 ${t.follow_count||0} 个抖音号 · 🎬 ${t.video_count||0} 条视频
+          ${t.last_video_at ? ' · 最近更新 ' + new Date(t.last_video_at + 'Z').toLocaleString() : ''}
+          ${t.created_at ? ' · 创建于 ' + new Date(t.created_at + 'Z').toLocaleDateString() : ''}
+        </div>
+        <div class="card-actions">
+          <button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();openVideos('${tid}')">🎬 视频列表</button>
+          <button class="btn btn-sm" onclick="event.stopPropagation();openUsers('${tid}')">👥 关注列表</button>
+          <button class="btn btn-sm btn-danger" onclick="event.stopPropagation();deleteType('${tid}','${tname.replace(/'/g,"\\\\'")}')">🗑 删除</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function deleteType(id, name) {
+  if (!confirm('确定删除类型「' + (name || id) + '」？\\n注意：类型对应的任务和视频不会被删除，只是无法再从该类型进入查看。')) return;
+  try {
+    let ok = false;
+    try {
+      const r = await fetch(API + '/api/types/' + encodeURIComponent(id), { method: 'DELETE' });
+      ok = r.ok;
+    } catch(e) {}
+    if (!ok) {
+      const r2 = await fetch(API + '/api/system_users/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (!r2.ok) throw new Error('删除失败');
+    }
+    showToast('已删除类型');
+    setTimeout(() => location.reload(), 500);
+  } catch(e) { showToast('删除失败: ' + e.message, true); }
+}
+
+function openCreateTypeModal() {
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `
+    <div class="modal-backdrop" onclick="if(event.target===this)closeModal()">
+      <div class="modal">
+        <h3>➕ 创建新类型</h3>
+        <div class="input-group">
+          <input type="text" id="newTypeName" placeholder="类型名称（如：财经号/体育号/情感号）" autocomplete="off">
+          <button class="btn" onclick="createTypeGo()">创建</button>
+          <button class="btn btn-sm btn-ghost" onclick="closeModal()">取消</button>
+        </div>
+      </div>
+    </div>`;
+  setTimeout(() => document.getElementById('newTypeName').focus(), 30);
+}
+function closeModal() { document.getElementById('modalRoot').innerHTML = ''; }
+async function createTypeGo() {
+  const name = document.getElementById('newTypeName').value.trim();
+  if (!name) { showToast('请输入类型名称', true); return; }
+  try {
+    let d = null;
+    try {
+      const r = await fetch(API + '/api/types', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ name })
+      });
+      if (r.ok) d = await r.json();
+    } catch(e) {}
+    if (!d) {
+      const r2 = await fetch(API + '/api/system_users', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ name })
+      });
+      if (!r2.ok) { const tmp = await r2.json(); throw new Error(tmp.detail); }
+      d = await r2.json();
+    }
+    closeModal();
+    const newId = d.type_id || d.id;
+    showToast('已创建：' + (d.type_name || d.name || newId));
+    setTimeout(() => openVideos(newId), 500);
+  } catch(e) { showToast('创建失败: ' + e.message, true); }
+}
+
+render();
 </script>
 </body>
 </html>"""
@@ -1299,7 +1470,7 @@ h1 { font-size: 1.5rem; margin-bottom: 12px; line-height: 1.4; }
 </head>
 <body>
 <div class="container">
-  <a id="backLink" href="/" class="back-link">← 返回类型列表</a>
+  <a id="backLink" href="/types" class="back-link">← 返回类型列表</a>
   <h1 id="taskTitle">加载中...</h1>
   <div class="info-grid" id="infoGrid"></div>
   <div id="resultSection"></div>
@@ -1315,15 +1486,20 @@ const task = /* TASK_JSON_PLACEHOLDER */;
   const typeName = task.type_name || task.user_name || '';
   const link = document.getElementById('backLink');
   if (link && typeId) {
-    const targetHash = `/#/type/${typeId}/videos`;
-    link.href = targetHash;
+    const params = new URLSearchParams();
+    params.set('type_id', typeId);
+    params.set('tab', 'videos');
+    const realTarget = '/?' + params.toString();
+    link.href = realTarget;
     link.textContent = `← 返回类型「${typeName || typeId}」的视频列表`;
-    link.addEventListener('click', e => {
-      e.preventDefault();
-      location.assign(targetHash);
-    });
+    // 再额外加一个快捷入口，放在返回链接旁
+    const small = document.createElement('a');
+    small.href = '/types';
+    small.className = 'back-link';
+    small.style.marginLeft = '16px';
+    small.textContent = '🗂 所有类型';
+    if (link.parentNode) link.parentNode.insertBefore(small, link.nextSibling);
   }
-  // 把 typeId 存到模块变量，轮询时带 header
   window.__TYPE_ID__ = typeId;
 })();
 function apiHeaders() {
