@@ -1315,12 +1315,12 @@ const task = /* TASK_JSON_PLACEHOLDER */;
   const typeName = task.type_name || task.user_name || '';
   const link = document.getElementById('backLink');
   if (link && typeId) {
-    link.href = `#/type/${typeId}/videos`;
+    const targetHash = `/#/type/${typeId}/videos`;
+    link.href = targetHash;
     link.textContent = `← 返回类型「${typeName || typeId}」的视频列表`;
-    // 无 hash 时补默认（不然点击 anchor 不会命中我们主页的 SPA hash 路由，因此这里直接写 location.href 跳转完整 URL）
     link.addEventListener('click', e => {
       e.preventDefault();
-      location.assign('/' + link.href.substring(location.origin.length + location.pathname.length));
+      location.assign(targetHash);
     });
   }
   // 把 typeId 存到模块变量，轮询时带 header
