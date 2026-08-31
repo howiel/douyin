@@ -334,6 +334,7 @@ init_db()
 class UserRequest(BaseModel):
     url: str
     user_id: Optional[str] = None
+    type_id: Optional[str] = None
 
 
 class TaskRequest(BaseModel):
@@ -341,6 +342,7 @@ class TaskRequest(BaseModel):
     model: str = "base"
     language: str = "zh"
     user_id: Optional[str] = None
+    type_id: Optional[str] = None
 
 
 class SystemUserRequest(BaseModel):
@@ -354,17 +356,24 @@ DEFAULT_SYSTEM_USER_ID = default_system_user_id()
 
 def resolve_system_user_id(
     req_body_user_id: Optional[str] = None,
+    req_body_type_id: Optional[str] = None,
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ) -> str:
     """
-    优先级:
-      1) 显式传进来的 req_body_user_id (POST body.user_id)
-      2) HTTP header X-User-Id
-      3) Query ?user_id=
-      4) 默认用户 (16 位 MD5 for "默认用户")
+    优先级（type_* 语义为"类型"，user_* 别名保留兼容）:
+      1) 显式 req.body.type_id / req.body.user_id
+      2) HTTP header: X-Type-Id / X-User-Id
+      3) Query: ?type_id= / ?user_id=
+      4) 默认用户/类型: 16 位 MD5 for "默认用户"
     """
-    candidate = req_body_user_id or header_uid or query_uid
+    candidate = (
+        req_body_type_id or req_body_user_id
+        or header_type_id or header_uid
+        or query_type_id or query_uid
+    )
     if candidate:
         candidate = str(candidate).strip()
         if candidate:
@@ -383,16 +392,25 @@ def resolve_system_user_id(
                     ).fetchone()
                     if r2:
                         return r2["id"]
-                return candidate  # 让后续接口处理「无此用户」
+                return candidate  # 让后续接口处理「无此用户/类型」
             # 已经是 16 hex: 直接用
             return candidate
     return DEFAULT_SYSTEM_USER_ID
 
 
-# ========== System Users API ==========
+# ========== Types API (原 System Users API，新语义"类型") ==========
 
-@app.get("/api/system_users")
-def list_system_users():
+def _enrich_type_row(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    # 同时保留旧字段(id/name) + 新语义字段(type_id/type_name)，兼容老客户端
+    if "id" in d and "type_id" not in d:
+        d["type_id"] = d["id"]
+    if "name" in d and "type_name" not in d:
+        d["type_name"] = d["name"]
+    return d
+
+
+def _list_system_users_raw():
     with get_db() as conn:
         rows = conn.execute("""
             SELECT su.id, su.name, su.created_at,
@@ -401,11 +419,22 @@ def list_system_users():
                    (SELECT MAX(created_at) FROM tasks t WHERE t.system_user_id = su.id) AS last_video_at
             FROM system_users su ORDER BY su.created_at DESC
         """).fetchall()
-        return [dict(r) for r in rows]
+        return [_enrich_type_row(r) for r in rows]
 
 
-@app.post("/api/system_users")
-def create_system_user(req: SystemUserRequest):
+@app.get("/api/system_users")
+def list_system_users():
+    """兼容旧名：获取系统用户列表。新客户端请用 GET /api/types。"""
+    return _list_system_users_raw()
+
+
+@app.get("/api/types")
+def list_types():
+    """新语义：类型列表（底层 = 原 system_users，字段同时返回 type_id/type_name）。"""
+    return _list_system_users_raw()
+
+
+def _create_system_user(req: SystemUserRequest):
     name = (req.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="name 不能为空")
@@ -417,7 +446,11 @@ def create_system_user(req: SystemUserRequest):
         ).fetchone()
         if existing:
             # 幂等：直接返回已存在的
-            return dict(existing)
+            out = _enrich_type_row(existing)
+            out["video_count"] = 0
+            out["follow_count"] = 0
+            out["last_video_at"] = None
+            return out
         conn.execute(
             "INSERT INTO system_users (id, name, created_at) VALUES (?, ?, ?)",
             (uid, name, now),
@@ -425,12 +458,26 @@ def create_system_user(req: SystemUserRequest):
         conn.commit()
         return {
             "id": uid,
+            "type_id": uid,
             "name": name,
+            "type_name": name,
             "created_at": now,
             "video_count": 0,
             "follow_count": 0,
             "last_video_at": None,
         }
+
+
+@app.post("/api/system_users")
+def create_system_user(req: SystemUserRequest):
+    """兼容旧名。新客户端请用 POST /api/types。"""
+    return _create_system_user(req)
+
+
+@app.post("/api/types")
+def create_type(req: SystemUserRequest):
+    """新语义：创建类型（JSON {"name":"财经号"} → 返回 {"type_id":16hex, "type_name":...}）。"""
+    return _create_system_user(req)
 
 
 # ========== Followed Accounts API (原 /api/users) ==========
@@ -439,9 +486,13 @@ def create_system_user(req: SystemUserRequest):
 def add_user(
     req: UserRequest,
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(req.user_id, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        req.user_id, req.type_id, header_uid, header_type_id, query_uid, query_type_id,
+    )
     match = re.search(r'user/([^?/]+)', req.url)
     if not match:
         raise HTTPException(status_code=400, detail="Invalid user URL")
@@ -474,15 +525,24 @@ def add_user(
             (sec_uid, system_uid, user_info['nickname'], user_info['avatar']),
         )
         conn.commit()
-    return {"message": "User added", "nickname": user_info['nickname'], "system_user_id": system_uid}
+    return {
+        "message": "User added",
+        "nickname": user_info['nickname'],
+        "system_user_id": system_uid,
+        "type_id": system_uid,
+    }
 
 
 @app.get("/api/users")
 def list_users(
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(None, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        None, None, header_uid, header_type_id, query_uid, query_type_id,
+    )
     with get_db() as conn:
         users = conn.execute("""
             SELECT fa.sec_uid, fa.nickname, fa.avatar, fa.last_check_time, fa.created_at,
@@ -503,9 +563,13 @@ def list_users(
 def delete_user(
     sec_uid: str,
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(None, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        None, None, header_uid, header_type_id, query_uid, query_type_id,
+    )
     with get_db() as conn:
         conn.execute(
             "DELETE FROM followed_accounts WHERE system_user_id=? AND sec_uid=?",
@@ -523,8 +587,13 @@ def _row_with_user_name(row: sqlite3.Row, conn: sqlite3.Connection) -> dict:
     if sid:
         r = conn.execute("SELECT name FROM system_users WHERE id=?", (sid,)).fetchone()
         d["user_name"] = r["name"] if r else ""
+        # 兼容新语义：同时返回 type_name / type_id
+        d["type_name"] = d["user_name"]
+        d["type_id"] = sid
     else:
         d["user_name"] = ""
+        d["type_name"] = ""
+        d["type_id"] = ""
     return d
 
 
@@ -532,9 +601,13 @@ def _row_with_user_name(row: sqlite3.Row, conn: sqlite3.Connection) -> dict:
 def list_videos(
     limit: int = 50,
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(None, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        None, None, header_uid, header_type_id, query_uid, query_type_id,
+    )
     with get_db() as conn:
         rows = conn.execute("""
             SELECT id, system_user_id, vid, url, followed_sec_uid, status, progress,
@@ -550,10 +623,14 @@ def list_videos(
 @app.post("/api/check_users")
 def trigger_check(
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    """Manually trigger user scan. 不传 user_id 则全量扫（保持 worker 兼容）"""
-    _ = resolve_system_user_id(None, header_uid, query_uid)
+    """Manually trigger user scan. 不传 user_id/type_id 则全量扫（保持 worker 兼容）"""
+    _ = resolve_system_user_id(
+        None, None, header_uid, header_type_id, query_uid, query_type_id,
+    )
     from worker import check_users as worker_check
     try:
         worker_check()
@@ -566,9 +643,13 @@ def trigger_check(
 def submit_task(
     req: TaskRequest,
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(req.user_id, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        req.user_id, req.type_id, header_uid, header_type_id, query_uid, query_type_id,
+    )
     task_id = str(uuid.uuid4())[:8]
     final_url = normalize_douyin_url(req.url)
     vid = extract_vid(final_url)
@@ -659,9 +740,13 @@ def submit_task(
 def get_task_status(
     task_id: str,
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(None, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        None, None, header_uid, header_type_id, query_uid, query_type_id,
+    )
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM tasks WHERE id=? AND system_user_id=?",
@@ -678,9 +763,13 @@ def get_task_status(
 @app.get("/api/tasks")
 def list_tasks(
     header_uid: Optional[str] = Header(default=None, alias="X-User-Id"),
+    header_type_id: Optional[str] = Header(default=None, alias="X-Type-Id"),
     query_uid: Optional[str] = Query(default=None, alias="user_id"),
+    query_type_id: Optional[str] = Query(default=None, alias="type_id"),
 ):
-    system_uid = resolve_system_user_id(None, header_uid, query_uid)
+    system_uid = resolve_system_user_id(
+        None, None, header_uid, header_type_id, query_uid, query_type_id,
+    )
     with get_db() as conn:
         rows = conn.execute(
             "SELECT id, system_user_id, vid, url, status, progress, title, author, duration, "
@@ -698,11 +787,12 @@ def health():
     with get_db() as conn:
         total = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         pending = conn.execute("SELECT COUNT(*) FROM processed_videos WHERE status='pending'").fetchone()[0]
-        users = conn.execute("SELECT COUNT(*) FROM system_users").fetchone()[0]
+        types = conn.execute("SELECT COUNT(*) FROM system_users").fetchone()[0]
     return {
         "status": "ok",
         "tasks": {"total": total, "pending_master": pending},
-        "system_users": users,
+        "system_users": types,
+        "types_count": types,
     }
 
 
@@ -755,25 +845,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>抖音视频监控 · v5</title>
+<title>抖音视频监控 · 类型独立视图</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
 .container { max-width: 900px; margin: 0 auto; padding: 20px; }
 .header-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
 h1 { font-size: 1.5rem; color: #38bdf8; display: flex; align-items: center; gap: 10px; }
-.user-switcher { display: flex; gap: 8px; align-items: center; }
-.user-switcher select, .user-switcher button, .user-switcher input {
+.type-switcher { display: flex; gap: 8px; align-items: center; }
+.type-switcher select, .type-switcher button, .type-switcher input {
   background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 13px;
 }
-.user-switcher button { background: #fbbf24; color: #1e293b; border: none; cursor: pointer; font-weight: 700; }
-.user-switcher button:hover { background: #fcd34d; }
+.type-switcher button { background: #fbbf24; color: #1e293b; border: none; cursor: pointer; font-weight: 700; }
+.type-switcher button:hover { background: #fcd34d; }
 .tabs { display: flex; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #334155; }
 .tab { padding: 10px 20px; cursor: pointer; color: #94a3b8; border-bottom: 2px solid transparent; transition: 0.2s; }
 .tab.active { color: #38bdf8; border-color: #38bdf8; }
 .content-section { display: none; }
 .content-section.active { display: block; }
 .section-hint { color: #64748b; font-size: 12px; margin: 4px 4px 12px; }
+.breadcrumb-hint { color: #fbbf24; font-size: 12px; margin: 4px 4px 12px; font-weight: 600; }
+.breadcrumb-hint a { color: #fbbf24; text-decoration: underline; cursor: pointer; }
 .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 12px; border: 1px solid #334155; display: flex; gap: 12px; align-items: start; }
 .card-img { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; background: #334155; }
 .card-body { flex: 1; }
@@ -786,8 +878,8 @@ h1 { font-size: 1.5rem; color: #38bdf8; display: flex; align-items: center; gap:
 .badge-failed { background: #ef444422; color: #ef4444; }
 .badge-downloading { background: #3b82f622; color: #3b82f6; }
 .badge-dedup { background: #fbbf2422; color: #fbbf24; }
-.user-card { cursor: pointer; transition: border-color .2s; }
-.user-card:hover { border-color: #fbbf24; }
+.type-card { cursor: pointer; transition: border-color .2s; }
+.type-card:hover { border-color: #fbbf24; }
 .input-group { background: #1e293b; padding: 16px; border-radius: 12px; margin-bottom: 20px; display: flex; gap: 10px; border: 1px solid #334155; flex-wrap: wrap; }
 input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; min-width: 200px; }
 .btn { padding: 10px 16px; border-radius: 8px; border: none; font-weight: 600; cursor: pointer; background: #38bdf8; color: #0f172a; }
@@ -810,31 +902,35 @@ input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; b
 <body>
 <div class="container">
   <div class="header-bar">
-    <h1>📺 抖音监控中心 · v5</h1>
-    <div class="user-switcher">
-      <label style="color:#94a3b8;font-size:12px">当前用户：</label>
+    <h1>📺 抖音监控中心 · 类型视图</h1>
+    <div class="type-switcher">
+      <label style="color:#94a3b8;font-size:12px">当前类型：</label>
       <select id="userSelect" onchange="onUserSelectChange()"></select>
-      <button onclick="openCreateUserModal()">+ 创建用户</button>
+      <button onclick="openCreateUserModal()">+ 创建类型</button>
     </div>
   </div>
 
+  <div id="routeBar"></div>
+
   <div class="tabs">
-    <div class="tab active" onclick="switchTab('systemUsers')">👨‍👩‍👧 用户列表</div>
+    <div class="tab active" onclick="switchTab('types')">🗂️ 类型列表</div>
     <div class="tab"        onclick="switchTab('videos')">🎬 视频列表</div>
     <div class="tab"        onclick="switchTab('users')">👥 关注列表</div>
   </div>
 
-  <div id="systemUsers" class="content-section active">
+  <div id="types" class="content-section active">
     <div id="systemUserList"><div class="empty">加载中...</div></div>
   </div>
 
   <div id="videos" class="content-section">
-    <div class="section-hint">当前用户：<b id="currentUserHintVideos">默认用户</b> · 列表每 5s 自动刷新</div>
+    <div id="breadcrumbVideos" class="breadcrumb-hint" style="display:none"></div>
+    <div class="section-hint">当前类型：<b id="currentUserHintVideos">默认类型</b> · 列表每 5s 自动刷新</div>
     <div id="videoList"><div class="empty">加载中...</div></div>
   </div>
 
   <div id="users" class="content-section">
-    <div class="section-hint">当前用户：<b id="currentUserHintUsers">默认用户</b></div>
+    <div id="breadcrumbUsers" class="breadcrumb-hint" style="display:none"></div>
+    <div class="section-hint">当前类型：<b id="currentUserHintUsers">默认类型</b></div>
     <div class="input-group">
       <input type="text" id="userUrl" placeholder="粘贴抖音用户主页链接...">
       <button class="btn" onclick="addUser()">添加关注</button>
@@ -848,7 +944,7 @@ input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; b
 <div id="modalRoot"></div>
 <script>
 const API = location.origin;
-const LS_KEY = 'current_user_id';
+const LS_KEY = 'current_type_id';
 
 function currentUserId() {
   const sel = document.getElementById('userSelect');
@@ -869,7 +965,8 @@ function setCurrentUser(id) {
 function apiHeaders(extra) {
   const hdrs = Object.assign({'Content-Type': 'application/json'}, extra || {});
   const uid = currentUserId();
-  if (uid) hdrs['X-User-Id'] = uid;
+  if (uid) hdrs['X-User-Id'] = uid; // 保持兼容
+  if (uid) hdrs['X-Type-Id'] = uid; // 新语义
   return hdrs;
 }
 function showToast(msg, err) {
@@ -882,88 +979,152 @@ function showToast(msg, err) {
 async function refreshUserSelect(prefId) {
   const sel = document.getElementById('userSelect');
   try {
-    const res = await fetch(API + '/api/system_users', { headers: apiHeaders() });
-    const list = await res.json();
+    // 新语义: GET /api/types；失败再回退旧 /api/system_users（兼容老部署）
+    let list = [];
+    try {
+      const r = await fetch(API + '/api/types', { headers: apiHeaders() });
+      if (r.ok) list = await r.json();
+    } catch (e) { /* ignore, fallback below */ }
+    if (!Array.isArray(list) || list.length === 0) {
+      const r2 = await fetch(API + '/api/system_users', { headers: apiHeaders() });
+      if (r2.ok) list = await r2.json();
+    }
     sel.innerHTML = '';
     if (!list.length) {
       const opt = document.createElement('option');
-      opt.value = ''; opt.textContent = '（暂无用户，点「+ 创建用户」）';
+      opt.value = ''; opt.textContent = '（暂无类型，点「+ 创建类型」）';
       sel.appendChild(opt);
       setCurrentUser('');
       return;
     }
     list.forEach(u => {
       const opt = document.createElement('option');
-      opt.value = u.id; opt.textContent = u.name;
-      opt.dataset.name = u.name;
+      opt.value = u.type_id || u.id;
+      const displayName = u.type_name || u.name || (u.type_id || u.id || '');
+      opt.textContent = displayName;
+      opt.dataset.name = displayName;
       sel.appendChild(opt);
     });
-    const desired = prefId || currentUserId() || list[0].id;
-    const exists = list.some(u => u.id === desired);
-    sel.value = exists ? desired : list[0].id;
+    const desired = prefId || currentUserId() || list[0].id || list[0].type_id;
+    const exists = list.some(u => (u.id === desired) || (u.type_id === desired));
+    sel.value = exists ? desired : (list[0].id || list[0].type_id);
     setCurrentUser(sel.value);
   } catch(e) { console.warn(e); }
 }
 function onUserSelectChange() {
-  setCurrentUser(document.getElementById('userSelect').value);
+  const newId = document.getElementById('userSelect').value;
+  setCurrentUser(newId);
+  // 切换下拉 → 更新 URL hash: 如果当前在 videos/users，push 路由 /#/type/<id>/videos 或 users
   const active = document.querySelector('.tab.active');
-  // 切用户后刷新当前 tab
   if (active) {
-    const m = active.getAttribute('onclick') || '';
-    const tab = m.match(/switchTab\\('([^']+)'\\)/);
-    if (tab) switchTab(tab[1], true);
+    const m = (active.getAttribute('onclick') || '').match(/switchTab\\('([^']+)'\\)/);
+    if (m) {
+      const tab = m[1];
+      if ((tab === 'videos' || tab === 'users') && newId) {
+        history.replaceState(null, '', `#/type/${newId}/${tab}`);
+      } else if (tab === 'types') {
+        history.replaceState(null, '', '#/');
+      }
+      switchTab(tab, true);
+    }
   }
 }
 
 function switchTab(id, skipUserHint) {
+  // 类型列表 tab 在 UI 上的 id 叫 "types"，但兼容老代码内部仍映射到 loadSystemUsers()
+  const dataId = (id === 'types') ? 'systemUsers' : id;
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.content-section').forEach(s => s.classList.remove('active'));
-  const btn = document.querySelector(`.tab[onclick="switchTab('${id}')"]`);
+  const tabLabel = (id === 'videos') ? 'videos' : (id === 'users' ? 'users' : 'types');
+  const btn = document.querySelector(`.tab[onclick="switchTab('${tabLabel}')"]`);
   if (btn) btn.classList.add('active');
-  const el = document.getElementById(id);
+  const el = document.getElementById(tabLabel);
   if (el) el.classList.add('active');
-  if (id === 'systemUsers') loadSystemUsers();
-  else if (id === 'videos') loadVideos();
-  else if (id === 'users') loadUsers();
+  updateBreadcrumb();
+  if (tabLabel === 'types') loadSystemUsers();
+  else if (tabLabel === 'videos') loadVideos();
+  else if (tabLabel === 'users') loadUsers();
 }
+
+// ======== Hash 路由：/#/type/<typeId>/videos 和 /#/type/<typeId>/users ========
+// 直接打开 URL 时：先 set 当前类型 → 再 switchTab 到对应页面 → 刷新
+function parseHashRoute() {
+  const h = location.hash || '';
+  const m = h.match(/^#\\/type\\/([^/]+)\\/(videos|users)$/);
+  if (m) return { typeId: decodeURIComponent(m[1]), tab: m[2] };
+  if (h === '' || h === '#' || h === '#/') return { typeId: null, tab: 'types' };
+  return null;
+}
+function updateBreadcrumb() {
+  const r = parseHashRoute();
+  const vBar = document.getElementById('breadcrumbVideos');
+  const uBar = document.getElementById('breadcrumbUsers');
+  const label = (id, name) => `🔗 类型视图：<b style="color:#fde68a">${name || id}</b>（ID: ${id}） · <a onclick="backToTypes()">← 返回类型列表</a>`;
+  if (vBar) { vBar.style.display = (r && r.tab === 'videos') ? 'block' : 'none'; if (r && r.tab === 'videos') {
+    const sel = document.getElementById('userSelect');
+    const opt = sel ? [].find.call(sel.options, o => o.value === r.typeId) : null;
+    vBar.innerHTML = label(r.typeId, opt ? (opt.dataset.name || opt.text) : '');
+  } }
+  if (uBar) { uBar.style.display = (r && r.tab === 'users') ? 'block' : 'none'; if (r && r.tab === 'users') {
+    const sel = document.getElementById('userSelect');
+    const opt = sel ? [].find.call(sel.options, o => o.value === r.typeId) : null;
+    uBar.innerHTML = label(r.typeId, opt ? (opt.dataset.name || opt.text) : '');
+  } }
+}
+async function applyHashRoute() {
+  const r = parseHashRoute();
+  if (!r) { updateBreadcrumb(); return; }
+  if (r.typeId) {
+    // 先刷新下拉（确保类型在下拉里存在，就算新 URL 带的是别的 ID 也能切过去）
+    await refreshUserSelect(r.typeId);
+  }
+  switchTab(r.tab);
+}
+window.addEventListener('hashchange', () => { applyHashRoute(); });
+function backToTypes() { history.pushState(null, '', '#/'); switchTab('types'); }
 
 async function loadSystemUsers() {
   const list = document.getElementById('systemUserList');
   try {
-    const res = await fetch(API + '/api/system_users', { headers: apiHeaders() });
-    const users = await res.json();
-    if (!users.length) {
-      list.innerHTML = '<div class="empty">尚未创建用户<button class="btn" style="margin-top:16px" onclick="openCreateUserModal()">+ 创建第一个用户</button></div>';
+    let rows = [];
+    try {
+      const r = await fetch(API + '/api/types', { headers: apiHeaders() });
+      if (r.ok) rows = await r.json();
+    } catch(e) {}
+    if (!Array.isArray(rows) || rows.length === 0) {
+      const r2 = await fetch(API + '/api/system_users', { headers: apiHeaders() });
+      if (r2.ok) rows = await r2.json();
+    }
+    if (!rows.length) {
+      list.innerHTML = '<div class="empty">尚未创建类型<button class="btn" style="margin-top:16px" onclick="openCreateUserModal()">+ 创建第一个类型</button></div>';
       return;
     }
-    list.innerHTML = users.map(u => `
-      <div class="card user-card" onclick="openUser('${u.id}','videos')">
+    list.innerHTML = rows.map(u => {
+      const tid = u.type_id || u.id;
+      const tname = u.type_name || u.name || tid;
+      return `
+      <div class="card type-card" onclick="openUser('${tid}','videos')">
         <div class="card-body">
-          <div class="card-title">${u.name} <span style="color:#64748b;font-weight:400;font-size:12px">ID: ${u.id}</span></div>
+          <div class="card-title">${tname} <span style="color:#64748b;font-weight:400;font-size:12px">类型ID: ${tid}</span></div>
           <div class="card-meta">
             👥 关注 ${u.follow_count||0} 个抖音号 · 🎬 ${u.video_count||0} 条视频
             ${u.last_video_at ? ' · 最近更新 ' + new Date(u.last_video_at + 'Z').toLocaleString() : ''}
           </div>
           <div style="margin-top:8px;text-align:right">
-            <span class="btn btn-sm" onclick="event.stopPropagation();openUser('${u.id}','videos')">➡ 视频</span>
-            <span class="btn btn-sm" onclick="event.stopPropagation();openUser('${u.id}','users')">➡ 关注</span>
+            <span class="btn btn-sm" onclick="event.stopPropagation();openUser('${tid}','videos')">➡ 视频</span>
+            <span class="btn btn-sm" onclick="event.stopPropagation();openUser('${tid}','users')">➡ 关注</span>
           </div>
         </div>
-      </div>
-    `).join('');
+      </div>`;
+    }).join('');
   } catch(e) { list.innerHTML = '<div class="empty">加载失败</div>'; console.error(e); }
 }
 
 function openUser(uid, tabName) {
-  const sel = document.getElementById('userSelect');
-  if (sel && [].some.call(sel.options, o => o.value === uid)) {
-    sel.value = uid;
-  } else {
-    // 不在下拉里：先刷下拉（可能是刚创建）
-    refreshUserSelect(uid);
-  }
-  setCurrentUser(uid);
-  switchTab(tabName || 'videos');
+  const realTab = (tabName === 'types') ? 'videos' : tabName;
+  // 跳 URL hash：/#/type/<uid>/videos 或 /users
+  history.pushState(null, '', `#/type/${uid}/${realTab}`);
+  applyHashRoute();
 }
 
 async function addUser() {
@@ -971,7 +1132,7 @@ async function addUser() {
   if (!url) { showToast('请输入链接', true); return; }
   try {
     const res = await fetch(API + '/api/users', {
-      method: 'POST', headers: apiHeaders(), body: JSON.stringify({ url })
+      method: 'POST', headers: apiHeaders(), body: JSON.stringify({ url, type_id: currentUserId() })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail);
@@ -1046,15 +1207,15 @@ async function loadVideos() {
   } catch(e) { list.innerHTML = '<div class="empty">加载失败</div>'; }
 }
 
-// ========== 创建用户 Modal ==========
+// ========== 创建类型 Modal ==========
 function openCreateUserModal() {
   const root = document.getElementById('modalRoot');
   root.innerHTML = `
     <div class="modal-backdrop" onclick="if(event.target===this)closeModal()">
       <div class="modal">
-        <h3>➕ 创建新用户</h3>
+        <h3>➕ 创建新类型</h3>
         <div class="input-group">
-          <input type="text" id="newUserName" placeholder="用户名称（如：客户A）" autocomplete="off">
+          <input type="text" id="newUserName" placeholder="类型名称（如：财经号/体育号）" autocomplete="off">
           <button class="btn" onclick="createUserGo()">创建</button>
           <button class="btn btn-sm" style="background:#475569;color:#fff" onclick="closeModal()">取消</button>
         </div>
@@ -1065,17 +1226,27 @@ function openCreateUserModal() {
 function closeModal() { document.getElementById('modalRoot').innerHTML = ''; }
 async function createUserGo() {
   const name = document.getElementById('newUserName').value.trim();
-  if (!name) { showToast('请输入用户名称', true); return; }
+  if (!name) { showToast('请输入类型名称', true); return; }
   try {
-    const res = await fetch(API + '/api/system_users', {
-      method: 'POST', headers: apiHeaders(), body: JSON.stringify({ name })
-    });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.detail);
+    let d = null;
+    try {
+      const r = await fetch(API + '/api/types', {
+        method: 'POST', headers: apiHeaders(), body: JSON.stringify({ name })
+      });
+      if (r.ok) d = await r.json();
+    } catch(e) {}
+    if (!d) {
+      const r2 = await fetch(API + '/api/system_users', {
+        method: 'POST', headers: apiHeaders(), body: JSON.stringify({ name })
+      });
+      if (!r2.ok) { const tmp = await r2.json(); throw new Error(tmp.detail); }
+      d = await r2.json();
+    }
     closeModal();
-    await refreshUserSelect(d.id);
+    const newId = d.type_id || d.id;
+    await refreshUserSelect(newId);
     loadSystemUsers();
-    showToast('已创建用户：' + d.name);
+    showToast('已创建类型：' + (d.type_name || d.name || newId));
   } catch(e) { showToast('创建失败: ' + e.message, true); }
 }
 
@@ -1086,8 +1257,9 @@ setInterval(() => {
 }, 5000);
 
 (async function boot() {
+  // 先刷新下拉，后应用 hash 路由（这样 URL 里带的 typeId 能精确匹配到下拉中）
   await refreshUserSelect();
-  loadSystemUsers();
+  await applyHashRoute();
 })();
 </script>
 </body>
@@ -1099,7 +1271,7 @@ DETAIL_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>任务详情</title>
+<title>任务详情 · 类型视图</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
@@ -1127,7 +1299,7 @@ h1 { font-size: 1.5rem; margin-bottom: 12px; line-height: 1.4; }
 </head>
 <body>
 <div class="container">
-  <a href="/" class="back-link">← 返回列表</a>
+  <a id="backLink" href="/" class="back-link">← 返回类型列表</a>
   <h1 id="taskTitle">加载中...</h1>
   <div class="info-grid" id="infoGrid"></div>
   <div id="resultSection"></div>
@@ -1135,6 +1307,31 @@ h1 { font-size: 1.5rem; margin-bottom: 12px; line-height: 1.4; }
 <div class="toast" id="toast"></div>
 <script>
 const task = /* TASK_JSON_PLACEHOLDER */;
+// 解析 URL ?type_id=xxx 或 ?user_id=xxx（兼容旧），优先读这俩，没有就从 task 自带的 type_id/user_name 反推
+(function resolveAndPatchBackLink() {
+  const sp = new URLSearchParams(location.search);
+  let typeId = sp.get('type_id') || sp.get('user_id');
+  if (!typeId) typeId = task.type_id || task.system_user_id || '';
+  const typeName = task.type_name || task.user_name || '';
+  const link = document.getElementById('backLink');
+  if (link && typeId) {
+    link.href = `#/type/${typeId}/videos`;
+    link.textContent = `← 返回类型「${typeName || typeId}」的视频列表`;
+    // 无 hash 时补默认（不然点击 anchor 不会命中我们主页的 SPA hash 路由，因此这里直接写 location.href 跳转完整 URL）
+    link.addEventListener('click', e => {
+      e.preventDefault();
+      location.assign('/' + link.href.substring(location.origin.length + location.pathname.length));
+    });
+  }
+  // 把 typeId 存到模块变量，轮询时带 header
+  window.__TYPE_ID__ = typeId;
+})();
+function apiHeaders() {
+  const h = {'Content-Type': 'application/json'};
+  const id = window.__TYPE_ID__ || '';
+  if (id) { h['X-User-Id'] = id; h['X-Type-Id'] = id; }
+  return h;
+}
 function showToast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.className = 'toast';
@@ -1150,9 +1347,11 @@ function statusBadge(status) {
 }
 function render() {
   document.getElementById('taskTitle').textContent = task.title || '未命名';
+  const typeName = task.type_name || task.user_name || task.system_user_id || '-';
+  const typeId = task.type_id || task.system_user_id || '-';
   document.getElementById('infoGrid').innerHTML = `
     <div class="info-card"><div class="info-label">状态</div><div class="info-value">${statusBadge(task.status)}</div></div>
-    <div class="info-card"><div class="info-label">所属用户</div><div class="info-value">${task.user_name || task.system_user_id || '-'}</div></div>
+    <div class="info-card"><div class="info-label">所属类型</div><div class="info-value" title="${typeId}">${typeName}<br><span style="color:#64748b;font-size:11px">ID: ${typeId}</span></div></div>
     <div class="info-card"><div class="info-label">作者</div><div class="info-value">${task.author || '-'}</div></div>
     <div class="info-card"><div class="info-label">时长</div><div class="info-value">${task.duration ? Math.floor(task.duration)+'s' : '-'}</div></div>
     <div class="info-card"><div class="info-label">进度</div><div class="info-value">${task.progress || '-'}</div></div>
@@ -1183,7 +1382,7 @@ function downloadTxt() {
 if (['pending','downloading','extracting','transcribing','summarizing'].includes(task.status)) {
   const timer = setInterval(async () => {
     try {
-      const res = await fetch(location.origin + '/api/status/' + task.id);
+      const res = await fetch(location.origin + '/api/status/' + task.id, { headers: apiHeaders() });
       Object.assign(task, await res.json());
       render();
       if (['completed','failed'].includes(task.status)) clearInterval(timer);
